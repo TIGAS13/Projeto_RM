@@ -1,0 +1,2 @@
+Tarefas a realizar:
+- Renomear a folga para distância mínima
