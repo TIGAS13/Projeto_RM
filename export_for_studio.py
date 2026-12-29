@@ -9,6 +9,7 @@ from lite6_kinematics import (
     position_jacobian,
     damped_pinv_and_nullspace,
     limit_nullspace_velocity,
+    ramp_speed_scales,
     min_arm_obstacle_clearance,
     build_obs,
 )
@@ -18,14 +19,15 @@ MODE = "rl"                        # "rl" | "gradiente" | "sem_null"
 MODEL_PATH = "ppo_lite6_nullspace" # Ficheiro .zip (sem extensão) na pasta Projeto
 OBS_CENTER = None                  # Ex.: [0.09, 0.09, 0.45] em metros, ou None para teste automático
 OUT_FILE = f"run_studio_{MODE}.py"
-ROBOT_IP_STUDIO = "192.168.1.176"      # Confirmar IP usado nos exemplos do UFactory Studio
+ROBOT_IP_STUDIO = "192.168.1.181"      # Confirmar IP usado nos exemplos do UFactory Studio
 
 # Parâmetros da tarefa (mantidos na zona de treino do PPO)
 Q_BASE = np.array([0.0, 0.35, 1.15, 0.0, 0.80, 0.0], dtype=np.float64)
 DELTA_X = np.array([0.0, 0.18, 0.0], dtype=np.float64)  # 18 cm ao longo de +Y
 TRAJ_TIME_VIRTUAL = 4.0            # Duração usada no treino (200 * 0.02 s)
-SPEED_SCALE = 0.40                 # 40% da velocidade de treino (~10 s reais)
-DT = 0.04                          # 25 Hz
+SPEED_SCALE = 0.15                 # 15% da velocidade de treino (primeiros ensaios; depois subir até 0.40)
+DT = 0.01                          # 100 Hz (a UFACTORY recomenda 50 a 200 Hz em modo servo)
+RAMP_TIME = 1.0                     # Segundos para acelerar no início e para travar no fim
 
 # Parâmetros do obstáculo ("copo") e margens de segurança [m]
 CUP_PHYSICAL_RADIUS = 0.04         # Raio real do copo
@@ -34,7 +36,7 @@ OBS_RADIUS_EFF = CUP_PHYSICAL_RADIUS + ARM_SAFETY_MARGIN
 
 # Travões de segurança
 V_MAX_NULL = 1.2                   # Mesmo limite do treino (antes de SPEED_SCALE)
-MAX_JOINT_VEL = 0.50               # Limite máximo de velocidade articular [rad/s]
+MAX_JOINT_VEL = 0.25               # Limite de velocidade articular [rad/s] (depois subir até 0.50)
 Z_MIN_TABLE = 0.05                 # Altura mínima permitida para a ponta [m]
 # ================================================
 
@@ -97,7 +99,9 @@ def generate_waypoints() -> list[list[float]]:
     if clear_init < 0.0:
         raise RuntimeError(f"Postura inicial colide com o obstáculo ({clear_init * 1000:.1f} mm)!")
 
-    n_steps = int(round(TRAJ_TIME_VIRTUAL / (SPEED_SCALE * DT)))
+    speed_scales = ramp_speed_scales(TRAJ_TIME_VIRTUAL, SPEED_SCALE, DT, RAMP_TIME)
+    n_steps = len(speed_scales)
+    t_virt = 0.0
     waypoints = [np.round(q_cmd, 5).tolist()]
     min_clear_mm = clear_init * 1000.0
     max_err_mm = 0.0
@@ -105,7 +109,8 @@ def generate_waypoints() -> list[list[float]]:
     clamped_steps = 0
 
     for k in range(1, n_steps + 1):
-        t_virt = k * SPEED_SCALE * DT
+        scale = speed_scales[k - 1]
+        t_virt += scale * DT
         x_des = x_start + xd_vel_nominal * t_virt
         x_cur = end_effector_pos(q_cmd)
 
@@ -126,12 +131,12 @@ def generate_waypoints() -> list[list[float]]:
 
         # Atenua só o espaço nulo quando uma junta se aproxima do limite
         dq_null_proj = N @ dq_null_virt
-        dq_null_safe = limit_nullspace_velocity(q_cmd, dq_task_virt, dq_null_proj, SPEED_SCALE * DT)
+        dq_null_safe = limit_nullspace_velocity(q_cmd, dq_task_virt, dq_null_proj, scale * DT)
         if not np.allclose(dq_null_safe, dq_null_proj):
             clamped_steps += 1
 
         dq_cmd = scale_velocity_preserving_dir(
-            SPEED_SCALE * (dq_task_virt + dq_null_safe),
+            scale * (dq_task_virt + dq_null_safe),
             MAX_JOINT_VEL,
         )
         q_next = q_cmd + dq_cmd * DT
@@ -162,61 +167,145 @@ def generate_waypoints() -> list[list[float]]:
     return waypoints
 
 
-def write_studio_script(waypoints: list[list[float]]) -> None:
-    lines = [
-        "import time",
-        "from xarm.wrapper import XArmAPI",
-        "",
-        f'ROBOT_IP = "{ROBOT_IP_STUDIO}"  # Confirmar IP nos exemplos do UFactory Studio',
-        f"DT = {DT}",
-        "WAYPOINTS = [",
-    ]
-    for w in waypoints:
-        lines.append(f"    {w},")
-    lines += [
-        "]",
-        "",
-        "",
-        "def main():",
-        "    arm = XArmAPI(ROBOT_IP)",
-        "    try:",
-        "        arm.motion_enable(enable=True)",
-        "        # 1. Ir lentamente para a postura inicial (modo posição)",
-        "        arm.set_mode(0)",
-        "        arm.set_state(0)",
-        "        time.sleep(0.2)",
-        "        ret = arm.set_servo_angle(angle=WAYPOINTS[0], speed=0.25, is_radian=True, wait=True)",
-        "        if ret != 0:",
-        '            raise RuntimeError(f"Erro ao ir para início: ret={ret}")',
-        "",
-        "        # 2. Executar trajetória pré-calculada em modo servo",
-        "        arm.set_mode(1)",
-        "        arm.set_state(0)",
-        "        time.sleep(0.2)",
-        "        for k, q in enumerate(WAYPOINTS[1:], start=1):",
-        "            t0 = time.perf_counter()",
-        "            ret = arm.set_servo_angle_j(angles=q, is_radian=True)",
-        "            if ret != 0:",
-        '                raise RuntimeError(f"Erro no passo {k}: ret={ret}")',
-        "            elapsed = time.perf_counter() - t0",
-        "            if elapsed < DT:",
-        "                time.sleep(DT - elapsed)",
-        '        print("Trajetória concluída com sucesso!")',
-        "    finally:",
-        "        try:",
-        "            arm.set_state(4)",
-        "        except Exception:",
-        "            pass",
-        "        arm.disconnect()",
-        "",
-        "",
-        'if __name__ == "__main__":',
-        "    main()",
-        "",
-    ]
-    with open(OUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
-    print(f"Ficheiro gerado: {OUT_FILE}")
+STUDIO_TEMPLATE = '''import math
+import time
+from xarm.wrapper import XArmAPI
+
+ROBOT_IP = "@IP@"  # Confirmar no UFactory Studio
+SIMULATION = True  # True = só o robô virtual se mexe | False = MOVE O ROBÔ REAL
+DT = @DT@
+MAX_START_DIFF = 15.0  # Distância máxima à postura inicial, por junta [°]
+WAYPOINTS = [
+@WAYPOINTS@
+]
+
+
+def check(code, action):
+    if code != 0:
+        raise RuntimeError(f"Erro em {action}: código {code}")
+
+
+def wait_until(condition, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.1)
+    return condition()
+
+
+def diagnosis(arm):
+    return (
+        f"estado={arm.get_state()[1]}, modo={arm.mode}, erro={arm.error_code}, aviso={arm.warn_code}, "
+        f"motores={arm.motor_enable_states}, simulação={arm.is_simulation_robot}"
+    )
+
+
+def angles_deg(arm):
+    code, angles = arm.get_servo_angle(is_radian=False)
+    check(code, "get_servo_angle")
+    return [round(a, 1) for a in angles[:6]]
+
+
+def check_start(arm):
+    """No robô real, só arranca se já estiver perto da postura inicial."""
+    start = [round(math.degrees(a), 1) for a in WAYPOINTS[0]]
+    current = angles_deg(arm)
+    print("Ângulos atuais [°]:  ", current)
+    print("Ângulos iniciais [°]:", start)
+    if max(abs(c - s) for c, s in zip(current, start)) > MAX_START_DIFF:
+        raise RuntimeError(f"Robô a mais de {MAX_START_DIFF}° da postura inicial. Leva-o lá primeiro no Studio.")
+
+
+def set_simulation(arm, value):
+    check(arm.set_simulation_robot(value), f"set_simulation_robot({value})")
+    if not wait_until(lambda: arm.is_simulation_robot == value, 3.0):
+        raise RuntimeError(f"O robô não confirmou simulação={value}. Nada foi movido. {diagnosis(arm)}")
+
+
+def enable_motors(arm):
+    """Liga os motores. Tem de ser fora da simulação, porque nela o robô não responde a este comando."""
+    arm.set_state(4)  # parado enquanto muda de modo
+    if arm.is_simulation_robot:
+        set_simulation(arm, False)
+    code = arm.motion_enable(enable=True)
+    if code == 3:
+        print("AVISO: motion_enable não teve resposta a tempo.", diagnosis(arm))
+    else:
+        check(code, "motion_enable")
+
+
+def prepare(arm, mode):
+    """Escolhe o modo e espera até o robô dizer que está pronto."""
+    check(arm.set_mode(mode), f"set_mode({mode})")
+    check(arm.set_state(0), "set_state(0)")
+    ready = wait_until(lambda: arm.get_state()[1] in (1, 2) and arm.mode == mode and not arm.has_error, 3.0)
+    if not ready:
+        raise RuntimeError(f"O robô não ficou pronto para o modo {mode}: {diagnosis(arm)}")
+
+
+def main():
+    arm = XArmAPI(ROBOT_IP)
+    time.sleep(0.5)  # dá tempo a receber o estado atual do robô
+    try:
+        code, (error, warning) = arm.get_err_warn_code()
+        if code != 0 or error != 0:
+            raise RuntimeError(
+                f"Robô com erro ativo (código={code}, erro={error}). Resolver no Studio. "
+                f"Ângulos atuais [°]: {angles_deg(arm)}"
+            )
+
+        enable_motors(arm)
+        set_simulation(arm, SIMULATION)
+        print(f"Punho (q5) máximo nesta trajetória: {max(abs(math.degrees(q[4])) for q in WAYPOINTS):.0f}°")
+        print("MODO:", "SIMULAÇÃO" if SIMULATION else "ROBÔ REAL")
+
+        if not SIMULATION:
+            check_start(arm)
+
+        # 1. Ir devagar para a postura inicial (modo posição)
+        prepare(arm, mode=0)
+        check(arm.set_servo_angle(angle=WAYPOINTS[0], speed=0.25, is_radian=True, wait=True), "ir para o início")
+
+        # 2. Enviar a trajetória a ritmo constante (modo servo)
+        prepare(arm, mode=1)
+        late = 0
+        next_time = time.perf_counter()
+        for k, q in enumerate(WAYPOINTS[1:], start=1):
+            if arm.state >= 3 or arm.has_error:
+                raise RuntimeError(f"Paragem no passo {k}: estado={arm.state}, erro={arm.error_code}")
+            code = arm.set_servo_angle_j(angles=q, is_radian=True)
+            if code != 0:
+                _, (error, warning) = arm.get_err_warn_code()
+                raise RuntimeError(
+                    f"Paragem no passo {k}: código={code}, erro do robô={error}, aviso={warning}, "
+                    f"ângulos atuais [°]={angles_deg(arm)}"
+                )
+            next_time += DT
+            wait = next_time - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+            else:
+                late += 1
+                next_time = time.perf_counter()  # não acelera para recuperar o atraso
+        print(f"Trajetória concluída. Passos atrasados: {late} de {len(WAYPOINTS) - 1}")
+    finally:
+        arm.set_state(4)
+        arm.disconnect()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def write_studio_script(waypoints: list[list[float]], out_file: str = OUT_FILE, dt: float = DT) -> None:
+    """Gera um script só com time + XArmAPI, para correr no Python do UFactory Studio."""
+    text = STUDIO_TEMPLATE.replace("@IP@", ROBOT_IP_STUDIO).replace("@DT@", str(dt))
+    text = text.replace("@WAYPOINTS@", "\n".join(f"    {w}," for w in waypoints))
+    with open(out_file, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(f"Ficheiro gerado: {out_file}")
 
 
 if __name__ == "__main__":

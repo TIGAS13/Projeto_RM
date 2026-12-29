@@ -76,12 +76,15 @@ def limit_nullspace_velocity(
     dq_null: np.ndarray,
     dt: float,
     margin: float = np.deg2rad(5.0),
+    brake_time: float = 0.2,
 ) -> np.ndarray:
     """
     Reduz a velocidade no espaço nulo (já projetada por N) para que nenhuma junta
     entre na margem de segurança antes do limite articular.
     Usa um único fator alpha em [0, 1]: a direção mantém-se e J*(alpha*dq_null) = 0.
+    A velocidade permitida é (ângulo que falta) / brake_time: a junta trava aos poucos.
     """
+    horizon = max(brake_time, dt)
     alpha = 1.0
     for i in range(6):
         if dq_null[i] > 0.0:
@@ -90,9 +93,21 @@ def limit_nullspace_velocity(
             room = min(Q_MIN[i] + margin - q[i], 0.0)
         else:
             continue
-        # Maior alpha que respeita: (dq_task + alpha * dq_null) * dt = room
-        alpha = min(alpha, (room / dt - dq_task[i]) / dq_null[i])
+        # Maior alpha que respeita: (dq_task + alpha * dq_null) * horizon = room
+        alpha = min(alpha, (room / horizon - dq_task[i]) / dq_null[i])
     return max(alpha, 0.0) * dq_null
+
+
+def ramp_speed_scales(total_time: float, speed_scale: float, dt: float, ramp_time: float) -> np.ndarray:
+    """
+    Fator de velocidade de cada passo: sobe de ~0 a speed_scale, mantém-se e volta a ~0.
+    A soma de (fator * dt) é total_time, por isso a trajetória percorrida é a mesma.
+    """
+    ramp_steps = max(int(round(ramp_time / dt)), 1)
+    n_steps = int(round(total_time / (speed_scale * dt))) + ramp_steps
+    k = np.arange(1, n_steps + 1)
+    shape = np.minimum(1.0, np.minimum(k, n_steps + 1 - k) / ramp_steps)
+    return shape * total_time / (dt * shape.sum())
 
 
 def closest_point_on_segment(p_a: np.ndarray, p_b: np.ndarray, p_obs: np.ndarray) -> np.ndarray:
