@@ -1,0 +1,44 @@
+FROM tiryoh/ros2-desktop-vnc:humble
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Ferramentas ROS 2 para o modelo 3D do Lite 6 e marcadores arrastáveis
+RUN apt-get update && apt-get install -y \
+    git \
+    python3-pip \
+    ros-humble-xacro \
+    ros-humble-robot-state-publisher \
+    ros-humble-interactive-markers \
+    && rm -rf /var/lib/apt/lists/*
+
+# Clona e compila apenas a descrição 3D oficial do Lite 6 (xarm_description)
+RUN mkdir -p /opt/lite6_ws/src && \
+    cd /opt/lite6_ws/src && \
+    git clone --depth 1 -b humble https://github.com/xArm-Developer/xarm_ros2.git && \
+    cd /opt/lite6_ws && \
+    /bin/bash -c "source /opt/ros/humble/setup.bash && colcon build --packages-up-to xarm_description"
+
+# Dependências Python para correr o teu modelo PPO (PyTorch CPU, mais leve)
+RUN pip3 install --no-cache-dir "numpy<2" torch --index-url https://download.pytorch.org/whl/cpu && \
+    pip3 install --no-cache-dir "numpy<2" gymnasium stable-baselines3
+
+# Carrega o ROS 2 e o Lite 6 automaticamente em todos os terminais do desktop
+RUN echo "source /opt/ros/humble/setup.bash" >> /etc/bash.bashrc && \
+    echo "source /opt/lite6_ws/install/setup.bash" >> /etc/bash.bashrc
+
+# Comando único 'iniciar_sim' para lançar tudo de uma vez (sem erros de Windows CRLF)
+RUN printf '#!/bin/bash\n\
+source /opt/ros/humble/setup.bash\n\
+source /opt/lite6_ws/install/setup.bash\n\
+cd /workspace\n\
+xacro $(ros2 pkg prefix xarm_description)/share/xarm_description/urdf/xarm_device.urdf.xacro dof:=6 robot_type:=lite > /tmp/lite6.urdf\n\
+pkill -f robot_state_publisher 2>/dev/null || true\n\
+pkill -f ros2_lite6_sim.py 2>/dev/null || true\n\
+ros2 run robot_state_publisher robot_state_publisher --ros-args -p robot_description:="$(cat /tmp/lite6.urdf)" &\n\
+RSP_PID=$!\n\
+python3 /workspace/ros2_lite6_sim.py &\n\
+SIM_PID=$!\n\
+trap "kill $RSP_PID $SIM_PID 2>/dev/null" EXIT\n\
+sleep 1\n\
+rviz2 -f link_base\n' > /usr/local/bin/iniciar_sim && chmod +x /usr/local/bin/iniciar_sim
