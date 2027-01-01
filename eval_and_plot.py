@@ -11,6 +11,7 @@ from lite6_kinematics import (
     limit_nullspace_velocity,
     min_arm_obstacle_clearance,
     build_obs,
+    rotation_angle,
 )
 from lite6_nullspace_env import Lite6NullSpaceEnv
 
@@ -19,7 +20,7 @@ def classical_nullspace_grad(
     q: np.ndarray,
     obs_center: np.ndarray,
     obs_radius: float,
-    v_max: float,
+    v_max: float = 1.2,
     d_infl: float = 0.12,
     k_gain: float = 15.0,
     eps: float = 1e-4,
@@ -49,6 +50,7 @@ def rollout(env: Lite6NullSpaceEnv, model: PPO, mode: str, seed: int) -> dict:
     pts_hist = []
     clearances = []
     task_errors = []
+    rotations = []
     limit_violated = False
 
     for k in range(1, env.max_steps + 1):
@@ -60,23 +62,18 @@ def rollout(env: Lite6NullSpaceEnv, model: PPO, mode: str, seed: int) -> dict:
         J_pinv, N = damped_pinv_and_nullspace(J)
         dq_task = J_pinv @ (env.xd_vel + 15.0 * (x_des - x_cur))
 
-        if mode == "sem_null":
-            dq_null = np.zeros(6)
-        elif mode == "gradiente":
-            dq_null = classical_nullspace_grad(
-                env.q, env.obs_center, env.obs_radius, env.v_max
-            )
+        # Cada controlador escolhe a inclinação da pinça (action) ou empurra as juntas (push)
+        action, push = np.zeros(2), np.zeros(6)
+        if mode == "gradiente":
+            push = classical_nullspace_grad(env.q, env.obs_center, env.obs_radius)
         elif mode == "rl":
             action, _ = model.predict(env._get_obs(), deterministic=True)
-            dq_null = np.clip(action, -1.0, 1.0) * env.v_max
         elif mode == "rl_falso":
-            obs = build_obs(env.q, env.xd_vel, fake_center, fake_radius)
+            obs = build_obs(env.q, env.xd_vel, fake_center, fake_radius, env.R_ref)
             action, _ = model.predict(obs, deterministic=True)
-            dq_null = np.clip(action, -1.0, 1.0) * env.v_max
-        else:
-            raise ValueError(f"Modo desconhecido: {mode}")
 
-        dq = dq_task + limit_nullspace_velocity(env.q, dq_task, N @ dq_null, env.dt)
+        dq_null = env.null_velocity(action, dq_task, N) + N @ push
+        dq = dq_task + limit_nullspace_velocity(env.q, dq_task, dq_null, env.dt)
         env.q = env.q + dq * env.dt
         if np.any(env.q < Q_MIN) or np.any(env.q > Q_MAX):
             limit_violated = True
@@ -85,11 +82,13 @@ def rollout(env: Lite6NullSpaceEnv, model: PPO, mode: str, seed: int) -> dict:
         clearances.append(
             min_arm_obstacle_clearance(env.q, env.obs_center, env.obs_radius) * 1000.0
         )
+        rotations.append(rotation_angle(env.q, env.R_ref))
         task_errors.append(np.linalg.norm(x_des - x_cur) * 1000.0)
 
     return {
         "pts": pts_hist,
         "clearance_mm": np.array(clearances),
+        "rotation": max(rotations),
         "task_err_mm": np.array(task_errors),
         "obs_center": env.obs_center.copy(),
         "obs_radius": env.obs_radius,
@@ -114,7 +113,7 @@ if __name__ == "__main__":
 
     modes = ["sem_null", "gradiente", "rl"]
     labels = {
-        "sem_null": "Sem espaço nulo",
+        "sem_null": "Sem desvio (pinça fixa)",
         "gradiente": "Gradiente clássico",
         "rl": "RL (PPO)",
         "rl_falso": "RL (copo falso)",
@@ -124,7 +123,7 @@ if __name__ == "__main__":
     # 1. Avaliação estatística em 300 episódios aleatórios
     n_episodes = 300
     eval_modes = modes + ["rl_falso"]
-    stats = {m: {"collisions": 0, "limits": 0, "min_clear": [], "max_err": []} for m in eval_modes}
+    stats = {m: {"collisions": 0, "limits": 0, "min_clear": [], "max_err": [], "rotation": []} for m in eval_modes}
     demo_seed = 0
 
     for seed in range(n_episodes):
@@ -136,16 +135,17 @@ if __name__ == "__main__":
             stats[m]["collisions"] += int(min_c < 0.0)
             stats[m]["limits"] += int(res_seed[m]["limit_violated"])
             stats[m]["min_clear"].append(min_c)
+            stats[m]["rotation"].append(res_seed[m]["rotation"])
             stats[m]["max_err"].append(res_seed[m]["task_err_mm"].max())
 
-    print(f"\n{'Controlador':<22} | {'Colisões (%)':<14} | {'Viola limites (%)':<17} | {'Folga mín. média [mm]':<22} | {'Erro máx. ponta [mm]'}")
-    print("-" * 106)
+    print(f"\n{'Controlador':<22} | {'Colisões (%)':<14} | {'Viola limites (%)':<17} | {'Folga mín. média [mm]':<22} | {'Rotação máx. da pinça [°]':<25} | {'Erro máx. ponta [mm]'}")
+    print("-" * 134)
     for m in eval_modes:
         col_pct = 100.0 * stats[m]["collisions"] / n_episodes
         lim_pct = 100.0 * stats[m]["limits"] / n_episodes
         print(
             f"{labels[m]:<22} | {col_pct:<14.1f} | {lim_pct:<17.1f} | "
-            f"{np.mean(stats[m]['min_clear']):<22.2f} | {np.mean(stats[m]['max_err']):.2f}"
+            f"{np.mean(stats[m]['min_clear']):<22.2f} | {np.mean(stats[m]['rotation']):<25.1f} | {np.mean(stats[m]['max_err']):.2f}"
         )
 
     # 2. Visualização detalhada de um cenário ilustrativo

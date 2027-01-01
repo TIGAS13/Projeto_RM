@@ -21,6 +21,6 @@ if __name__ == "__main__":
         verbose=1,
     )
 
-    model.learn(total_timesteps=1_000_000)
+    model.learn(total_timesteps=2_000_000)
     model.save("ppo_lite6_nullspace")
     print("Treino concluído e modelo guardado!")

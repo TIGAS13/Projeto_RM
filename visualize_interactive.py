@@ -7,8 +7,11 @@ from lite6_kinematics import (
     mdh_transform,
     position_jacobian,
     damped_pinv_and_nullspace,
+    limit_nullspace_velocity,
     min_arm_obstacle_clearance,
+    TOOL_LENGTH,
 )
+from eval_and_plot import classical_nullspace_grad
 from lite6_nullspace_env import Lite6NullSpaceEnv
 
 # Mesma tabela MDH nominal de lite6_kinematics.py: (a, alpha, d, theta_offset)
@@ -42,27 +45,8 @@ def forward_kinematics_full(q: np.ndarray):
         if i in (0, 2, 3, 5):  # omite duplicados coincidentes apenas na polilinha
             render_pts.append(T[:3, 3].copy())
 
+    render_pts.append((T @ np.array([0.0, 0.0, TOOL_LENGTH, 1.0]))[:3])  # ponta da pinça
     return np.array(j_origins), np.array(j_z_axes), np.array(render_pts)
-
-
-def classical_nullspace_grad(
-    q: np.ndarray,
-    obs_center: np.ndarray,
-    obs_radius: float,
-    v_max: float,
-    d_infl: float = 0.12,
-    k_gain: float = 15.0,
-    eps: float = 1e-4,
-) -> np.ndarray:
-    d0 = min_arm_obstacle_clearance(q, obs_center, obs_radius)
-    if d0 >= d_infl:
-        return np.zeros(6, dtype=np.float64)
-    grad = np.zeros(6, dtype=np.float64)
-    for i in range(6):
-        dq = np.zeros(6)
-        dq[i] = eps
-        grad[i] = (min_arm_obstacle_clearance(q + dq, obs_center, obs_radius) - d0) / eps
-    return np.clip(k_gain * ((d_infl - d0) / d_infl) * grad, -v_max, v_max)
 
 
 def rollout(env: Lite6NullSpaceEnv, model: PPO, mode: str, seed: int) -> dict:
@@ -79,15 +63,15 @@ def rollout(env: Lite6NullSpaceEnv, model: PPO, mode: str, seed: int) -> dict:
         J_pinv, N = damped_pinv_and_nullspace(J)
         dq_task = J_pinv @ (env.xd_vel + 15.0 * (x_des - x_cur))
 
-        if mode == "sem_null":
-            dq_null = np.zeros(6)
-        elif mode == "gradiente":
-            dq_null = classical_nullspace_grad(env.q, env.obs_center, env.obs_radius, env.v_max)
-        else:
+        action, push = np.zeros(2), np.zeros(6)
+        if mode == "gradiente":
+            push = classical_nullspace_grad(env.q, env.obs_center, env.obs_radius)
+        elif mode == "rl":
             action, _ = model.predict(env._get_obs(), deterministic=True)
-            dq_null = np.clip(action, -1.0, 1.0) * env.v_max
 
-        env.q = env.q + (dq_task + N @ dq_null) * env.dt
+        dq_null = env.null_velocity(action, dq_task, N) + N @ push
+        dq_null = limit_nullspace_velocity(env.q, dq_task, dq_null, env.dt)
+        env.q = env.q + (dq_task + dq_null) * env.dt
 
         jo, jz, rp = forward_kinematics_full(env.q)
         qs.append(env.q.copy())
@@ -132,7 +116,7 @@ def main():
     env = Lite6NullSpaceEnv()
     model = PPO.load("ppo_lite6_nullspace")
     modes = ["sem_null", "gradiente", "rl"]
-    labels = {"sem_null": "Sem espaço nulo", "gradiente": "Gradiente clássico", "rl": "RL (PPO)"}
+    labels = {"sem_null": "Sem desvio (pinça fixa)", "gradiente": "Gradiente clássico", "rl": "RL (PPO)"}
     colors = {"sem_null": "tab:red", "gradiente": "tab:orange", "rl": "tab:blue"}
     t_vec = np.arange(1, env.max_steps + 1) * env.dt
     axis_len = 0.065
@@ -164,7 +148,7 @@ def main():
     txt_j12 = ax3d.text(0, 0, 0, "J1/J2", fontsize=8, fontweight="bold")
     txt_j3 = ax3d.text(0, 0, 0, "J3", fontsize=8, fontweight="bold")
     txt_j45 = ax3d.text(0, 0, 0, "J4/J5", fontsize=8, fontweight="bold")
-    txt_j6 = ax3d.text(0, 0, 0, "J6/TCP", fontsize=8, fontweight="bold")
+    txt_j6 = ax3d.text(0, 0, 0, "J6", fontsize=8, fontweight="bold")
 
     ax3d.set_xlabel("X [m]")
     ax3d.set_ylabel("Y [m]")
